@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,6 +86,13 @@ const smartScanInterval = 30 * time.Minute
 // Refresh updates SMART data for all devices and reports whether every device
 // was collected, which lets the hub prune records of removed devices.
 func (sm *SmartManager) Refresh(forceScan bool) (bool, error) {
+	return sm.RefreshDevice(forceScan, "")
+}
+
+// RefreshDevice updates SMART data for the device named deviceName. If
+// deviceName is empty, refreshes all devices. A single-device refresh keeps the
+// data of the other devices and never reports completeness.
+func (sm *SmartManager) RefreshDevice(forceScan bool, deviceName string) (bool, error) {
 	sm.refreshMutex.Lock()
 	defer sm.refreshMutex.Unlock()
 
@@ -93,9 +101,33 @@ func (sm *SmartManager) Refresh(forceScan bool) (bool, error) {
 		slog.Debug("smartctl scan failed", "err", scanErr)
 	}
 
-	data := make(map[string]*smart.SmartData, len(targets))
-	last := make(map[string]smartResult, len(targets))
-	complete := scanErr == nil
+	partial := deviceName != ""
+	var data map[string]*smart.SmartData
+	var last map[string]smartResult
+	if partial {
+		targets = slices.DeleteFunc(targets, func(t smartTarget) bool { return t.name != deviceName })
+		sm.Lock()
+		data = maps.Clone(sm.data)
+		sm.Unlock()
+		last = maps.Clone(sm.last)
+		if data == nil {
+			data = make(map[string]*smart.SmartData, len(targets))
+		}
+		if last == nil {
+			last = make(map[string]smartResult, len(targets))
+		}
+		// Drop the previous readings of the refreshed targets; they are re-added below.
+		for _, target := range targets {
+			if prev, ok := last[target.key]; ok {
+				delete(data, prev.key)
+				delete(last, target.key)
+			}
+		}
+	} else {
+		data = make(map[string]*smart.SmartData, len(targets))
+		last = make(map[string]smartResult, len(targets))
+	}
+	complete := scanErr == nil && !partial
 	var collectErr error
 	for _, target := range targets {
 		result, err := sm.collectTarget(target)
